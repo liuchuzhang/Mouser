@@ -131,7 +131,7 @@ def _macos_app_bundles_in_path(path: str | None) -> tuple[str, ...]:
 
 
 @functools.lru_cache(maxsize=256)
-def _read_macos_bundle_identifier(app_path: str | None) -> str | None:
+def macos_bundle_identifier(app_path: str | None) -> str | None:
     if not app_path:
         return None
     info_path = os.path.join(app_path, "Contents", "Info.plist")
@@ -160,7 +160,7 @@ def _macos_running_app_identities(app) -> tuple[str, ...]:
         *_macos_app_bundles_in_path(executable_path),
     ])
     for app_path in bundles:
-        bundle_ident = _read_macos_bundle_identifier(app_path)
+        bundle_ident = macos_bundle_identifier(app_path)
         if bundle_ident:
             identities.append(bundle_ident)
         identities.append(app_path)

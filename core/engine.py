@@ -95,6 +95,7 @@ class Engine:
         }
         self._current_profile: str = self.cfg.get("active_profile", "default")
         self._app_detector = AppDetector(self._on_app_change)
+        self._foreground_identity = ()
         self._profile_change_cb = None       # UI callback
         self._connection_change_cb = None   # UI callback for device status
         self._status_cb = None             # UI callback for status messages
@@ -171,6 +172,7 @@ class Engine:
         self.hook.invert_hscroll = settings.get("invert_hscroll", False)
         if hasattr(self.hook, "ignore_trackpad"):
             self.hook.ignore_trackpad = settings.get("ignore_trackpad", True)
+        self._configure_smooth_scroll()
         self.hook.debug_mode = self._debug_events_enabled
         ring_btn_key = next(
             (k for k, v in mappings.items()
@@ -943,8 +945,25 @@ class Engine:
     # ------------------------------------------------------------------
     # Per-app auto-switching
     # ------------------------------------------------------------------
+    def _configure_smooth_scroll(self):
+        if hasattr(self.hook, "configure_smooth_scroll"):
+            self.hook.configure_smooth_scroll(
+                self.cfg.get("settings", {}).get("smooth_scroll"),
+                self._foreground_identity,
+            )
+
+    def set_smooth_scroll(self, settings):
+        """Apply slider changes without resetting button mappings or HID."""
+        with self._lock:
+            self.cfg.setdefault("settings", {})["smooth_scroll"] = settings
+            self._configure_smooth_scroll()
+
     def _on_app_change(self, app_identity: tuple[str, ...]):
         """Called by AppDetector when foreground window changes."""
+        self._foreground_identity = app_identity
+        # Exceptions are independent of button profiles, even for two apps
+        # that both use the default profile.
+        self._configure_smooth_scroll()
         target = get_profile_for_app_identity(self.cfg, app_identity)
         if target == self._current_profile:
             return

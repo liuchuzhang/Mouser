@@ -96,6 +96,39 @@ class BackendDeviceLayoutTests(unittest.TestCase):
         ):
             return Backend(engine=engine, root_dir=root_dir)
 
+    def test_smooth_scroll_updates_engine_and_resets_only_parameters(self):
+        backend = self._make_backend()
+        backend._engine = unittest.mock.Mock()
+        with (
+            patch("ui.backend.save_config") as save,
+            patch("PySide6.QtWidgets.QFileDialog.getOpenFileName",
+                  return_value=("/Applications/Editor.app", "")),
+            patch("ui.backend.macos_bundle_identifier", return_value="com.editor"),
+            patch("ui.backend.app_catalog.get_app_label", return_value="Editor"),
+        ):
+            backend.setSmoothScrollEnabled(True)
+            backend.setSmoothScrollElastic(False)
+            backend.setSmoothScrollParameter("min_step", 150)
+            backend.setSmoothScrollParameter("duration", 1.6)
+            self.assertEqual(backend.smoothScroll["min_step"], 100)
+            self.assertEqual(backend.smoothScroll["duration"], 1.6)
+            backend.addSmoothScrollApp("Add")
+            self.assertEqual(backend.smoothScrollApps, [
+                {"id": "com.editor", "label": "Editor", "enabled": False}
+            ])
+            backend.resetSmoothScrollParameters()
+            self.assertTrue(backend.smoothScroll["enabled"])
+            self.assertFalse(backend.smoothScroll["elastic"])
+            self.assertEqual(backend.smoothScroll["duration"], 4.3)
+            self.assertEqual(backend.smoothScroll["min_step"], 33.6)
+            backend.setSmoothScrollAppEnabled("com.editor", True)
+            backend.addSmoothScrollApp("Add")
+            self.assertEqual(backend.smoothScroll["overrides"], {"com.editor": True})
+            backend.removeSmoothScrollApp("com.editor")
+            self.assertEqual(backend.smoothScrollApps, [])
+            save.assert_called_with(backend._cfg)
+            backend._engine.set_smooth_scroll.assert_called_with(backend.smoothScroll)
+
     @staticmethod
     def _fake_create_profile(cfg, name, label=None, copy_from="default", apps=None):
         updated = copy.deepcopy(cfg)

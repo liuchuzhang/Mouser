@@ -1177,6 +1177,14 @@ Item {
 
             Item { width: 1; height: 16 }
 
+            SmoothScrollCard {
+                visible: backend.isMacOS
+                width: parent.width - 72
+                anchors.horizontalCenter: parent.horizontalCenter
+            }
+
+            Item { width: 1; height: 16; visible: backend.isMacOS }
+
             // ── Scroll Direction ──────────────────────────────────
             Rectangle {
                 width: parent.width - 72

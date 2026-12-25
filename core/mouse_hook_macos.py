@@ -3,6 +3,7 @@ macOS mouse hook implementation.
 """
 
 import functools
+import math
 import queue
 import sys
 import threading
@@ -10,6 +11,8 @@ import time
 
 from core.mouse_hook_base import BaseMouseHook, HidGestureListener
 from core.mouse_hook_types import MouseEvent, hscroll_event_type
+from core.scroll_edge_macos import ScrollEdgeMonitor, chrome_at_point
+from core.smooth_scroll import ScrollMotion, enabled_for_app, scroll_settings
 
 try:
     import objc
@@ -49,11 +52,19 @@ _BTN_TO_GESTURE_OWNER = {
     _BTN_BACK: "xbutton1",
     _BTN_FORWARD: "xbutton2",
 }
-_SCROLL_INVERT_MARKER = 0x4D4F5553
+_SMOOTH_SCROLL_MARKER = 0x4D4F5553
 _INJECTED_EVENT_MARKER = 0x4D4F5554
 _SHIFT_WHEEL_HSCROLL_MARKER = 0x4D4F5556
 _kCGEventTapDisabledByTimeout = 0xFFFFFFFE
 _kCGEventTapDisabledByUserInput = 0xFFFFFFFF
+
+
+def _scroll_modifier_held(flags):
+    return flags & (
+        Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskAlternate
+        | Quartz.kCGEventFlagMaskControl | Quartz.kCGEventFlagMaskShift
+        | Quartz.kCGEventFlagMaskSecondaryFn
+    )
 
 
 class _TapReturnBox:
@@ -82,6 +93,15 @@ class MouseHook(BaseMouseHook):
         self._tap = None
         self._tap_source = None
         self.ignore_trackpad = True
+        self._scroll_motion = None
+        self._scroll_gesture = None
+        self._scroll_momentum = False
+        self._drag_pixels = 0
+        self._scroll_timer = None
+        self._scroll_edges = None
+        self._scroll_target_point = None
+        self._scroll_target_pending = False
+        self._edge_logged = False
         self._wake_observer = None
         self._screens_wake_observer = None
         self._session_resign_observer = None
@@ -93,18 +113,191 @@ class MouseHook(BaseMouseHook):
         self._tap_return_box = _TapReturnBox()
         self._tap_return_box.__pyobjc_object__ = None
 
+    def configure_smooth_scroll(self, raw, app_identity):
+        settings = scroll_settings(raw)
+        # A new app must never inherit the previous window's momentum.
+        # Configuration may run on the HID thread. Only the tap's run loop
+        # touches the timer and mutates the current motion.
+        chrome = any(name.casefold() == "com.google.chrome" for name in app_identity)
+        self._scroll_motion = (ScrollMotion(settings, browser_momentum=chrome)
+                               if enabled_for_app(settings, app_identity) else None)
+
+    def _post_scroll_pixels(self, vertical, horizontal, phase=0, momentum=0):
+        event = Quartz.CGEventCreateScrollWheelEvent(
+            None, Quartz.kCGScrollEventUnitPixel, 2, vertical, horizontal
+        )
+        Quartz.CGEventSetFlags(event, 0)
+        Quartz.CGEventSetIntegerValueField(
+            event, Quartz.kCGEventSourceUserData, _SMOOTH_SCROLL_MARKER
+        )
+        if phase:
+            Quartz.CGEventSetIntegerValueField(
+                event, Quartz.kCGScrollWheelEventScrollPhase, phase
+            )
+        if momentum:
+            Quartz.CGEventSetIntegerValueField(
+                event, Quartz.kCGScrollWheelEventMomentumPhase, momentum
+            )
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+
+    def _post_browser_scroll(self, motion, vertical):
+        # Chrome's web content may have no AXVerticalScrollBar. Start a
+        # short touch, then let the compositor handle collisions throughout
+        # a single inertia sequence, including subsequent free-spin notches.
+        if self._drag_pixels < motion.ELASTIC_PIXELS:
+            limit = motion.ELASTIC_PIXELS - self._drag_pixels
+            drag = max(-limit, min(limit, vertical))
+            phase = Quartz.kCGScrollPhaseChanged if self._drag_pixels else Quartz.kCGScrollPhaseBegan
+            self._post_scroll_pixels(drag, 0, phase)
+            self._scroll_gesture = motion
+            self._drag_pixels += abs(drag)
+            vertical -= drag
+        if vertical:
+            if self._scroll_momentum:
+                phase = Quartz.kCGMomentumScrollPhaseContinue
+            else:
+                self._post_scroll_pixels(0, 0, Quartz.kCGScrollPhaseEnded)
+                self._scroll_momentum = True
+                phase = Quartz.kCGMomentumScrollPhaseBegin
+            self._post_scroll_pixels(vertical, 0, momentum=phase)
+
+    def _finish_scroll_gesture(self, cancelled=True):
+        if self._scroll_gesture is None:
+            return
+        self._scroll_gesture = None
+        self._drag_pixels = 0
+        if self._scroll_momentum:
+            self._scroll_momentum = False
+            self._post_scroll_pixels(0, 0, momentum=Quartz.kCGMomentumScrollPhaseEnd)
+            return
+        phase = Quartz.kCGScrollPhaseCancelled if cancelled else Quartz.kCGScrollPhaseEnded
+        self._post_scroll_pixels(0, 0, phase)
+
+    def _cancel_scroll(self, *, completed=False):
+        self._scroll_target_point = None
+        self._scroll_target_pending = False
+        if self._scroll_edges and not completed:
+            self._scroll_edges.reset()
+        if self._scroll_timer is not None:
+            self._scroll_timer.invalidate()
+            self._scroll_timer = None
+        if self._scroll_motion is not None:
+            self._scroll_motion.reset()
+        self._finish_scroll_gesture()
+
+    def _queue_scroll(self, motion, event):
+        def points(axis):
+            # Some wheels send only fractional lines (16.16) or whole lines.
+            for field, scale in (("PointDelta", 1), ("FixedPtDelta", 10 / 65536), ("Delta", 10)):
+                key = getattr(Quartz, f"kCGScrollWheelEvent{field}Axis{axis}")
+                delta = Quartz.CGEventGetIntegerValueField(event, key)
+                if delta:
+                    return delta * scale
+            return 0
+
+        vertical, horizontal = points(1), points(2)
+        if not (vertical or horizontal):
+            return False
+        now = time.monotonic()
+        if motion.elastic and vertical and not horizontal:
+            point = tuple(Quartz.CGEventGetLocation(event))
+            if (self._scroll_edges and not motion.browser_momentum
+                    and self._scroll_edges.suppress(motion, vertical, point, now)):
+                return True
+            if (not motion.active or self._scroll_target_point is None
+                    or math.dist(point, self._scroll_target_point) > 10):
+                # Resolve the pointer target on the timer, outside the tap.
+                self._scroll_target_point = point
+                self._scroll_target_pending = True
+        elif self._scroll_edges:
+            self._scroll_edges.reset()
+        # A same-direction Chrome burst shares one gesture. Reversals and
+        # separate strokes must release the old target before adding input.
+        if (not motion.browser_momentum or self._scroll_gesture is not motion
+                or horizontal or vertical * motion.pending[0] <= 0
+                or motion.last_vertical is None or now - motion.last_vertical > .35):
+            self._finish_scroll_gesture()
+        if self._scroll_timer is None:
+            from Foundation import NSRunLoop, NSRunLoopCommonModes, NSTimer
+
+            timer = NSTimer.timerWithTimeInterval_repeats_block_(
+                1 / 120, True, self._scroll_frame
+            )
+            NSRunLoop.currentRunLoop().addTimer_forMode_(timer, NSRunLoopCommonModes)
+            self._scroll_timer = timer
+        motion.add(vertical, horizontal, now)
+        return True
+
+    @_autoreleased
+    def _scroll_frame(self, timer):
+        try:
+            motion = self._scroll_motion
+            if (not self._running or not self._should_intercept_events()
+                    or motion is None or not motion.active
+                    or _scroll_modifier_held(Quartz.CGEventSourceFlagsState(
+                        Quartz.kCGEventSourceStateCombinedSessionState))):
+                self._cancel_scroll()
+                return
+            if self._scroll_target_pending:
+                self._scroll_target_pending = False
+                chrome = chrome_at_point(self._scroll_target_point)
+                if chrome is None:
+                    chrome = motion.default_browser_momentum
+                if chrome != motion.browser_momentum:
+                    self._finish_scroll_gesture()
+                    if self._scroll_edges:
+                        self._scroll_edges.reset()
+                    motion.browser_momentum = chrome
+            now = time.monotonic()
+            browser = motion.browser_momentum and not motion.pending[1]
+            if (self._scroll_edges and motion.elastic and not browser and not motion.rebounding
+                    and motion.pending[0] and not motion.pending[1]):
+                point = tuple(Quartz.CGEventGetLocation(Quartz.CGEventCreate(None)))
+                if self._scroll_edges.reached(motion, point, now):
+                    if not self._edge_logged:
+                        print("[MouseHook] Scroll boundary detected, coast stopped", flush=True)
+                        self._edge_logged = True
+                    if self._scroll_gesture is motion:
+                        # The existing tail already stretched the view.
+                        self._finish_scroll_gesture(cancelled=False)
+                        self._cancel_scroll(completed=True)
+                        return
+                    motion.rebound(now)
+            elastic_tail = motion.elastic_tail
+            vertical, horizontal = motion.advance(now)
+            if self._scroll_gesture is not motion or not (elastic_tail or browser):
+                self._finish_scroll_gesture()
+            if browser and vertical:
+                self._post_browser_scroll(motion, vertical)
+            elif vertical or horizontal:
+                # Ordinary pixel scrolling stops at the document boundary.
+                # Only the small, low-speed tail can stretch the target view.
+                phase = 0
+                if elastic_tail and vertical and not horizontal:
+                    phase = (Quartz.kCGScrollPhaseChanged if self._scroll_gesture
+                             else Quartz.kCGScrollPhaseBegan)
+                self._post_scroll_pixels(vertical, horizontal, phase)
+                if phase:
+                    self._scroll_gesture = motion
+            if not motion.active:
+                self._finish_scroll_gesture(cancelled=False)
+                self._cancel_scroll(completed=True)
+        except Exception as exc:
+            self._cancel_scroll()
+            self._scroll_motion = None
+            print(f"[MouseHook] Smooth scrolling disabled: {exc}")
+
     def _negate_scroll_axis(self, cg_event, axis):
-        for field_name in (
-            f"kCGScrollWheelEventDeltaAxis{axis}",
-            f"kCGScrollWheelEventFixedPtDeltaAxis{axis}",
-            f"kCGScrollWheelEventPointDeltaAxis{axis}",
-        ):
-            field = getattr(Quartz, field_name, None)
-            if field is None:
-                continue
-            value = Quartz.CGEventGetIntegerValueField(cg_event, field)
-            if value:
-                Quartz.CGEventSetIntegerValueField(cg_event, field, -value)
+        # Writing DeltaAxis also recalculates both higher-precision fields
+        # on macOS. Read all three before changing anything, then restore
+        # the exact magnitudes (including zeros) with the opposite sign.
+        fields = [
+            getattr(Quartz, f"kCGScrollWheelEvent{kind}Axis{axis}")
+            for kind in ("Delta", "FixedPtDelta", "PointDelta")
+        ]
+        values = [Quartz.CGEventGetIntegerValueField(cg_event, field) for field in fields]
+        for field, value in zip(fields, values):
+            Quartz.CGEventSetIntegerValueField(cg_event, field, -value)
 
     def _post_shift_hscroll_event(self, cg_event):
         """Translate Shift+vertical-wheel into a horizontal scroll event.
@@ -177,58 +370,6 @@ class MouseHook(BaseMouseHook):
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, new_event)
         return True
 
-    def _post_inverted_scroll_event(self, cg_event):
-        v_point = Quartz.CGEventGetIntegerValueField(
-            cg_event, Quartz.kCGScrollWheelEventPointDeltaAxis1
-        )
-        h_point = Quartz.CGEventGetIntegerValueField(
-            cg_event, Quartz.kCGScrollWheelEventPointDeltaAxis2
-        )
-        if self.invert_vscroll:
-            v_point = -v_point
-        if self.invert_hscroll:
-            h_point = -h_point
-
-        inverted = Quartz.CGEventCreateScrollWheelEvent(
-            None,
-            Quartz.kCGScrollEventUnitPixel,
-            2,
-            v_point,
-            h_point,
-        )
-        if not inverted:
-            return False
-        Quartz.CGEventSetFlags(inverted, Quartz.CGEventGetFlags(cg_event))
-        Quartz.CGEventSetIntegerValueField(
-            inverted, Quartz.kCGEventSourceUserData, _SCROLL_INVERT_MARKER
-        )
-        for axis in (1, 2):
-            sign = -1 if (
-                (axis == 1 and self.invert_vscroll)
-                or (axis == 2 and self.invert_hscroll)
-            ) else 1
-            for field_name in (
-                f"kCGScrollWheelEventDeltaAxis{axis}",
-                f"kCGScrollWheelEventFixedPtDeltaAxis{axis}",
-                f"kCGScrollWheelEventPointDeltaAxis{axis}",
-            ):
-                field = getattr(Quartz, field_name, None)
-                if field is None:
-                    continue
-                value = Quartz.CGEventGetIntegerValueField(cg_event, field)
-                Quartz.CGEventSetIntegerValueField(inverted, field, sign * value)
-        for field_name in (
-            "kCGScrollWheelEventScrollPhase",
-            "kCGScrollWheelEventMomentumPhase",
-        ):
-            field = getattr(Quartz, field_name, None)
-            if field is None:
-                continue
-            value = Quartz.CGEventGetIntegerValueField(cg_event, field)
-            Quartz.CGEventSetIntegerValueField(inverted, field, value)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, inverted)
-        return True
-
     def _emit_gesture_swipe(self, mouse_event):
         self._enqueue_dispatch_event(mouse_event)
 
@@ -270,6 +411,7 @@ class MouseHook(BaseMouseHook):
                 # A pending owner-gesture release may have been dropped while
                 # the tap was disabled -- abort it so the cursor can't freeze.
                 self.abort_button_gesture("tap_disabled")
+                self._cancel_scroll()
                 Quartz.CGEventTapEnable(self._tap, True)
                 return cg_event
 
@@ -399,19 +541,27 @@ class MouseHook(BaseMouseHook):
                     cg_event, Quartz.kCGEventSourceUserData
                 )
                 if source_marker in (
-                    _SCROLL_INVERT_MARKER,
+                    _SMOOTH_SCROLL_MARKER,
                     _SHIFT_WHEEL_HSCROLL_MARKER,
                 ):
                     return cg_event
-                if self.ignore_trackpad:
-                    scroll_phase = Quartz.CGEventGetIntegerValueField(
-                        cg_event, Quartz.kCGScrollWheelEventScrollPhase
+                motion = self._scroll_motion
+                if (self.ignore_trackpad or motion) and any(
+                    Quartz.CGEventGetIntegerValueField(cg_event, field)
+                    for field in (
+                        Quartz.kCGScrollWheelEventScrollPhase,
+                        Quartz.kCGScrollWheelEventMomentumPhase,
+                        Quartz.kCGScrollWheelEventIsContinuous,
                     )
-                    momentum_phase = Quartz.CGEventGetIntegerValueField(
-                        cg_event, Quartz.kCGScrollWheelEventMomentumPhase
-                    )
-                    if scroll_phase != 0 or momentum_phase != 0:
+                ):
+                    self._cancel_scroll()
+                    motion = None
+                    if self.ignore_trackpad:
                         return cg_event
+                flags = Quartz.CGEventGetFlags(cg_event)
+                if motion and _scroll_modifier_held(flags):
+                    self._cancel_scroll()
+                    motion = None
                 h_delta = Quartz.CGEventGetIntegerValueField(
                     cg_event, Quartz.kCGScrollWheelEventFixedPtDeltaAxis2
                 )
@@ -429,7 +579,6 @@ class MouseHook(BaseMouseHook):
                     except Exception:
                         pass
                 if h_delta == 0:
-                    flags = Quartz.CGEventGetFlags(cg_event)
                     if flags & Quartz.kCGEventFlagMaskShift:
                         v_fixed = Quartz.CGEventGetIntegerValueField(
                             cg_event,
@@ -446,9 +595,15 @@ class MouseHook(BaseMouseHook):
                     mouse_event = None
                 if should_block:
                     return None
-                if (self.invert_vscroll or self.invert_hscroll) and not self.wheel_native_invert_active:
-                    if self._post_inverted_scroll_event(cg_event):
-                        return None
+                # Apply software inversion once, after action dispatch and
+                # before damping. Bypassed events keep their original units.
+                if not self.wheel_native_invert_active:
+                    if self.invert_vscroll:
+                        self._negate_scroll_axis(cg_event, 1)
+                    if self.invert_hscroll:
+                        self._negate_scroll_axis(cg_event, 2)
+                if motion and self._queue_scroll(motion, cg_event):
+                    return None
 
             if mouse_event:
                 self._enqueue_dispatch_event(mouse_event)
@@ -540,6 +695,7 @@ class MouseHook(BaseMouseHook):
             self._start_resume_recovery("screens wake")
 
         def _on_session_resign(notification):
+            self._cancel_scroll()
             print("[MouseHook] Session deactivated", flush=True)
 
         def _on_session_activate(notification):
@@ -641,6 +797,7 @@ class MouseHook(BaseMouseHook):
         )
         Quartz.CGEventTapEnable(self._tap, True)
         print("[MouseHook] CGEventTap enabled and integrated with run loop", flush=True)
+        self._scroll_edges = ScrollEdgeMonitor()
         self._running = True
 
         self._dispatch_thread = threading.Thread(
@@ -657,6 +814,10 @@ class MouseHook(BaseMouseHook):
     def stop(self):
         self._unregister_wake_observer()
         self._running = False
+        self._cancel_scroll()
+        if self._scroll_edges:
+            self._scroll_edges.close()
+            self._scroll_edges = None
         self.abort_button_gesture("stop")
         self._stop_hid_listener()
         self._connected_device = None
@@ -689,7 +850,7 @@ __all__ = [
     "_BTN_MIDDLE",
     "_BTN_BACK",
     "_BTN_FORWARD",
-    "_SCROLL_INVERT_MARKER",
+    "_SMOOTH_SCROLL_MARKER",
     "_INJECTED_EVENT_MARKER",
     "_SHIFT_WHEEL_HSCROLL_MARKER",
     "_kCGEventTapDisabledByTimeout",

@@ -21,6 +21,8 @@ import weakref
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
+import core
+
 
 class _Event:
     """Stand-in for a CGEventRef proxy (weak-referenceable)."""
@@ -34,12 +36,12 @@ class MacOSTapReturnBoxPortableTests(unittest.TestCase):
         self.quartz = MagicMock(name="Quartz")
         self.quartz.CGEventTapCreate.return_value = object()
 
-        sys.modules.pop("core.mouse_hook_macos", None)
         patcher = patch.dict(sys.modules, {"objc": fake_objc, "Quartz": self.quartz})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.addCleanup(sys.modules.pop, "core.mouse_hook_macos", None)
-        self.module = importlib.import_module("core.mouse_hook_macos")
+        with patch.object(core, "mouse_hook_macos", None, create=True):
+            sys.modules.pop("core.mouse_hook_macos", None)
+            self.module = importlib.import_module("core.mouse_hook_macos")
         self.hook = self.module.MouseHook()
 
     def test_tap_is_registered_with_the_box_returning_entry(self):

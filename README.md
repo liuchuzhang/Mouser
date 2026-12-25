@@ -114,6 +114,8 @@ That's it. The app opens, drops a tray / menu-bar icon, and starts remapping imm
 - **Smart Shift** — toggle Logitech's ratchet ↔ free-spin scroll mode (HID++ `0x2111`), with a sensitivity threshold and a mappable `Toggle SmartShift` action.
 - **Switch scroll mode** — bind a button to flip ratchet / free-spin without opening the UI; defaults to mode-shift.
 - **Scroll direction inversion** — independent toggles for vertical and horizontal scroll.
+- **Smooth scrolling (macOS)** — Enable it in General and adjust minimum step, speed gain and duration. Increase duration for a longer vertical glide that travels farther after the wheel stops. After a fast burst, a light reverse tick within 85 ms stops the glide. A further tick scrolls in the new direction. Set exceptions for individual foreground apps or remove them to follow the global switch. Hold ⌘, ⌥, ⌃, ⇧ or Fn to bypass smoothing. Trackpad gestures stay native.
+- **Edge bounce (macOS)** — When the pointer is over Google Chrome, even in the background, Mouser groups same-direction wheel ticks into a touch gesture followed by momentum. Chrome controls the bounce and individual pages can disable it. In other apps that expose scrollbar position through Accessibility, reaching either edge stops the glide and triggers one small bounce. Continued wheel spin in the same direction is ignored. Reversing responds immediately. If the position is unavailable, only the end of the glide uses an elastic gesture. The app controls the visible stretch. Turn off Edge bounce to keep smoothing without the stretch.
 - **Gesture button + swipe actions** — tap for one action, swipe up/down/left/right for four others.
 
 ### Cross-platform

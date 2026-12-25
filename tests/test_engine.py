@@ -119,6 +119,18 @@ class EngineHorizontalScrollTests(unittest.TestCase):
         ):
             return Engine()
 
+    def test_smooth_scroll_tracks_apps_sharing_the_default_profile(self):
+        engine = self._make_engine()
+        engine.hook.configure_smooth_scroll = Mock()
+        settings = {"enabled": True, "overrides": {"com.editor": False}}
+        engine.set_smooth_scroll(settings)
+        with patch("core.engine.get_profile_for_app_identity", return_value="default"):
+            for app in ("com.editor", "com.browser"):
+                engine._on_app_change((app,))
+                engine.hook.configure_smooth_scroll.assert_called_with(settings, (app,))
+        engine.set_smooth_scroll({"enabled": False})
+        engine.hook.configure_smooth_scroll.assert_called_with({"enabled": False}, ("com.browser",))
+
     def test_hscroll_desktop_action_uses_cooldown(self):
         engine = self._make_engine()
         handler = engine._make_hscroll_handler("space_left")

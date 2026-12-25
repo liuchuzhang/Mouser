@@ -25,6 +25,8 @@ from core.config import (
     GESTURE_SWIPE_ACTION, SWIPE_CAPABLE_BUTTONS, GESTURE_SWIPE_DIRECTIONS,
 )
 from core import app_catalog
+from core.app_detector import macos_bundle_identifier
+from core.smooth_scroll import PARAMETERS as SCROLL_PARAMETERS, scroll_settings
 from core.device_layouts import get_device_layout, get_manual_layout_choices
 from core.key_capture import create_super_key_guard
 from core.key_registry import (
@@ -229,6 +231,7 @@ class Backend(QObject):
     # ── Signals ────────────────────────────────────────────────
     mappingsChanged = Signal()
     settingsChanged = Signal()
+    smoothScrollChanged = Signal()
     profilesChanged = Signal()
     activeProfileChanged = Signal()
     statusMessage = Signal(str)
@@ -844,6 +847,17 @@ class Backend(QObject):
     @Property(bool, notify=settingsChanged)
     def invertHScroll(self):
         return self._cfg.get("settings", {}).get("invert_hscroll", False)
+
+    @Property("QVariantMap", notify=smoothScrollChanged)
+    def smoothScroll(self):
+        return scroll_settings(self._cfg.get("settings", {}).get("smooth_scroll"))
+
+    @Property(list, notify=smoothScrollChanged)
+    def smoothScrollApps(self):
+        return [
+            {"id": key, "label": app_catalog.get_app_label(key), "enabled": enabled}
+            for key, enabled in self.smoothScroll["overrides"].items()
+        ]
 
     @Property(bool, notify=settingsChanged)
     def ignoreTrackpad(self):
@@ -1801,6 +1815,60 @@ class Backend(QObject):
     @Slot(int)
     def setScrollForce(self, scroll_force):
         self._applySmartShift(scroll_force=scroll_force)
+
+    def _save_smooth_scroll(self, settings):
+        settings = scroll_settings(settings)
+        if settings == self.smoothScroll:
+            return
+        self._cfg.setdefault("settings", {})["smooth_scroll"] = settings
+        save_config(self._cfg)
+        if self._engine:
+            self._engine.set_smooth_scroll(settings)
+        self.smoothScrollChanged.emit()
+
+    @Slot(bool)
+    def setSmoothScrollEnabled(self, enabled):
+        self._save_smooth_scroll({**self.smoothScroll, "enabled": enabled})
+
+    @Slot(bool)
+    def setSmoothScrollElastic(self, enabled):
+        self._save_smooth_scroll({**self.smoothScroll, "elastic": enabled})
+
+    @Slot(str, float)
+    def setSmoothScrollParameter(self, key, value):
+        if key in SCROLL_PARAMETERS:
+            self._save_smooth_scroll({**self.smoothScroll, key: value})
+
+    @Slot()
+    def resetSmoothScrollParameters(self):
+        settings = self.smoothScroll
+        for key in SCROLL_PARAMETERS:
+            settings.pop(key)
+        self._save_smooth_scroll(settings)
+
+    @Slot(str)
+    def addSmoothScrollApp(self, title):
+        from PySide6.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(None, title, "/Applications", "Apps (*.app)")
+        if not path:
+            return
+        key = macos_bundle_identifier(path) or path
+        settings = self.smoothScroll
+        settings["overrides"].setdefault(key, not settings["enabled"])
+        self._save_smooth_scroll(settings)
+
+    @Slot(str, bool)
+    def setSmoothScrollAppEnabled(self, key, enabled):
+        settings = self.smoothScroll
+        if key in settings["overrides"]:
+            settings["overrides"][key] = enabled
+            self._save_smooth_scroll(settings)
+
+    @Slot(str)
+    def removeSmoothScrollApp(self, key):
+        settings = self.smoothScroll
+        settings["overrides"].pop(key, None)
+        self._save_smooth_scroll(settings)
 
     @Slot(bool)
     def setInvertVScroll(self, value):

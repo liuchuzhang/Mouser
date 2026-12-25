@@ -10,6 +10,7 @@ import sys
 import tempfile
 from urllib.parse import quote
 from core import app_catalog
+from core.smooth_scroll import scroll_settings
 
 if sys.platform == "darwin":
     CONFIG_DIR = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Mouser")
@@ -269,6 +270,7 @@ DEFAULT_CONFIG = {
         "hscroll_threshold": 0.1,
         "invert_hscroll": False,  # swap horizontal scroll directions
         "invert_vscroll": False,  # swap vertical scroll directions
+        "smooth_scroll": scroll_settings(),
         "dpi": 1000,              # pointer speed / DPI setting
         "smart_shift_mode": "ratchet",
         "smart_shift_enabled": False,
